@@ -1,0 +1,1405 @@
+diff -ruN -x '*.cpp' src/constants.hpp work/constants.hpp
+--- src/constants.hpp	2026-11-22 20:34:59.000000000 +0000
++++ work/constants.hpp	2026-11-22 21:10:11.642882768 +0000
+@@ -133,12 +133,58 @@
+         return 8 * OC::OWF_BLOCK_SIZE * (OC::OWF_ROUNDS - 1);
+ }
+ 
+-template <secpar S, owf O> constexpr std::size_t compute_owf_witness_bits()
++// Length of the extended witness (OWF key, key-schedule S-box outputs and encryption states).
++template <secpar S, owf O> constexpr std::size_t compute_owf_ext_witness_bits()
+ {
+     using OC = OWF_CONSTANTS<S, O>;
+     return OC::OWF_KEY_WITNESS_BITS + OC::OWF_BLOCKS * OC::OWF_ENC_WITNESS_BITS_PER_BLOCK;
+ }
+ 
++// Length of the witness that is committed to with VOLE. With masked PRG, only (key | seed) is
++// committed; all other extended-witness bits are recomputed as PRG(seed) + C.
++template <secpar S, owf O> constexpr std::size_t compute_owf_witness_bits()
++{
++    if constexpr (is_owf_with_masked_prg(O))
++        return secpar_to_bits(S) + masked_prg_params<S, O>::SEED_BITS;
++    else
++        return compute_owf_ext_witness_bits<S, O>();
++}
++
++// Number of extended-witness bits that are masked by the PRG output (= PRG output length).
++template <secpar S, owf O> constexpr std::size_t compute_owf_masked_bits()
++{
++    if constexpr (is_owf_with_masked_prg(O))
++        return compute_owf_ext_witness_bits<S, O>() - secpar_to_bits(S);
++    else
++        return 0;
++}
++
++// Algebraic degree (in the committed bits) of an extended-witness bit.
++template <secpar S, owf O> constexpr std::size_t compute_owf_witness_bit_degree()
++{
++    if constexpr (is_owf_with_masked_prg(O))
++        return masked_prg_params<S, O>::DEGREE;
++    else
++        return 1;
++}
++
++template <secpar S, owf O> constexpr std::size_t compute_owf_qs_degree()
++{
++    static_assert(!is_owf_with_masked_prg(O) ||
++                      (is_owf_with_zero_sboxes(O) && !is_owf_with_norm_proof(O) &&
++                       !is_owf_with_deg7_proof(O)),
++                  "masked PRG is only implemented for the per-round inverse constraints");
++    if constexpr (is_owf_with_masked_prg(O))
++        // x^2 * y + x and x * y^2 + y with x, y of degree DEGREE each
++        return 2 * compute_owf_witness_bit_degree<S, O>();
++    else if constexpr (is_owf_with_deg7_proof(O))
++        return 7;
++    else if constexpr (is_owf_with_norm_proof(O))
++        return 3;
++    else
++        return 2;
++}
++
+ // Compute the total number of constraints for an OWF.
+ template <secpar S, owf O> constexpr std::size_t compute_owf_num_constraints()
+ {
+@@ -199,15 +245,11 @@
+ 
+     constexpr static std::size_t OWF_NUM_CONSTRAINTS = detail::compute_owf_num_constraints<S, O>();
+     constexpr static std::size_t WITNESS_BITS = detail::compute_owf_witness_bits<S, O>();
+-    constexpr static std::size_t QS_DEGREE = []
+-    {
+-        if constexpr (is_owf_with_deg7_proof(O))
+-            return 7;
+-        else if constexpr (is_owf_with_norm_proof(O))
+-            return 3;
+-        else
+-            return 2;
+-    }();
++    // Extended witness (all S-box outputs), the committed witness and the PRG-masked part.
++    constexpr static std::size_t EXT_WITNESS_BITS = detail::compute_owf_ext_witness_bits<S, O>();
++    constexpr static std::size_t MASKED_BITS = detail::compute_owf_masked_bits<S, O>();
++    constexpr static std::size_t WITNESS_BIT_DEGREE = detail::compute_owf_witness_bit_degree<S, O>();
++    constexpr static std::size_t QS_DEGREE = detail::compute_owf_qs_degree<S, O>();
+ 
+     using block_t = block128;
+ 
+@@ -242,15 +284,11 @@
+ 
+     constexpr static std::size_t OWF_NUM_CONSTRAINTS = detail::compute_owf_num_constraints<S, O>();
+     constexpr static std::size_t WITNESS_BITS = detail::compute_owf_witness_bits<S, O>();
+-    constexpr static std::size_t QS_DEGREE = []
+-    {
+-        if constexpr (is_owf_with_deg7_proof(O))
+-            return 7;
+-        else if constexpr (is_owf_with_norm_proof(O))
+-            return 3;
+-        else
+-            return 2;
+-    }();
++    // Extended witness (all S-box outputs), the committed witness and the PRG-masked part.
++    constexpr static std::size_t EXT_WITNESS_BITS = detail::compute_owf_ext_witness_bits<S, O>();
++    constexpr static std::size_t MASKED_BITS = detail::compute_owf_masked_bits<S, O>();
++    constexpr static std::size_t WITNESS_BIT_DEGREE = detail::compute_owf_witness_bit_degree<S, O>();
++    constexpr static std::size_t QS_DEGREE = detail::compute_owf_qs_degree<S, O>();
+ 
+     using block_t = block_secpar<S>;
+ 
+@@ -463,6 +501,8 @@
+     // Compile-time consistency checks
+     static_assert(P::OWF_CONSTS::WITNESS_BITS % 8 == 0,
+                   "The witness size needs to be divisible by 8.");
++    static_assert(P::OWF_CONSTS::MASKED_BITS % 8 == 0,
++                  "The number of masked bits needs to be divisible by 8.");
+     // static_assert(VOLE_ROWS % 8 == 0, "VOLE_ROWS needs to be divisible by 8.");
+     static_assert(VOLE_CORRECTION_ROWS % 8 == 0,
+                   "VOLE_CORRECTION_ROWS needs to be divisible by 8.");
+diff -ruN -x '*.cpp' src/faest.inc work/faest.inc
+--- src/faest.inc	2026-11-22 20:34:59.000000000 +0000
++++ work/faest.inc	2026-11-22 21:13:09.609986103 +0000
+@@ -57,6 +57,9 @@
+     std::array<uint8_t, sizeof(seed) + sizeof(iv_pre)> seed_iv_pre;
+     hasher.init(S);
+     hasher.update(&sk.sk, sizeof(sk.sk));
++    if constexpr (is_owf_with_masked_prg(P::owf_v))
++        // the PRG seed is part of the secret key
++        hasher.update(sk.seed.data(), sk.seed.size());
+     hasher.update(&mu, sizeof(mu));
+     if (random_seed) // rho (NB: spec assumes rho is always given and \lambda bit long)
+         hasher.update(random_seed, random_seed_len);
+diff -ruN -x '*.cpp' src/faest_keys.hpp work/faest_keys.hpp
+--- src/faest_keys.hpp	2026-11-22 20:34:59.000000000 +0000
++++ work/faest_keys.hpp	2026-11-22 21:12:35.322385892 +0000
+@@ -34,14 +34,42 @@
+         static_assert(false, "unsupported OWF");
+ }();
+ 
+-// The size of the FAEST secret key is the size of the secret key and the input to the OWF.
++// Size of the PRG seed in the secret key (masked-PRG variants only).
+ template <typename P>
+-constexpr std::size_t FAEST_SECRET_KEY_BYTES = P::secpar_bytes + FAEST_IV_BYTES<P>;
++constexpr std::size_t FAEST_PRG_SEED_BYTES = []
++{
++    if constexpr (is_owf_with_masked_prg(P::owf_v))
++        return masked_prg_params<P::secpar_v, P::owf_v>::SEED_BITS / 8;
++    else
++        return 0;
++}();
++
++// Size of the public mask C in the public key (masked-PRG variants only).
++template <typename P>
++constexpr std::size_t FAEST_MASK_BYTES = (P::OWF_CONSTS::MASKED_BITS + 7) / 8;
++
++// The size of the FAEST secret key is the size of the secret key and the input to the OWF (plus
++// the PRG seed for masked-PRG variants).
++template <typename P>
++constexpr std::size_t FAEST_SECRET_KEY_BYTES =
++    P::secpar_bytes + FAEST_IV_BYTES<P> + FAEST_PRG_SEED_BYTES<P>;
++
++// The size of the public key is the size of the input and the output of the OWF (plus the mask C
++// for masked-PRG variants).
++template <typename P>
++constexpr std::size_t FAEST_PUBLIC_KEY_BYTES = FAEST_IV_BYTES<P> +
++                                               P::OWF_CONSTS::OWF_BLOCKS *
++                                                   P::OWF_CONSTS::OWF_BLOCK_SIZE +
++                                               FAEST_MASK_BYTES<P>;
+ 
+-// The size of the public key is the size of the input and the output of the OWF.
++// Storage for the PRG seed / mask; empty for variants without masked PRG.
++template <typename P>
++using faest_prg_seed_t =
++    std::conditional_t<is_owf_with_masked_prg(P::owf_v),
++                       std::array<uint8_t, FAEST_PRG_SEED_BYTES<P>>, std::monostate>;
+ template <typename P>
+-constexpr std::size_t FAEST_PUBLIC_KEY_BYTES =
+-    FAEST_IV_BYTES<P> + P::OWF_CONSTS::OWF_BLOCKS * P::OWF_CONSTS::OWF_BLOCK_SIZE;
++using faest_mask_t = std::conditional_t<is_owf_with_masked_prg(P::owf_v),
++                                        std::array<uint8_t, FAEST_MASK_BYTES<P>>, std::monostate>;
+ 
+ namespace detail
+ {
+@@ -70,10 +98,12 @@
+     // Sizes of the various fields in bytes.
+     constexpr static std::size_t SIZE_OWF_INPUT = FAEST_IV_BYTES<P>;
+     constexpr static std::size_t SIZE_OWF_KEY = P::secpar_bytes;
++    constexpr static std::size_t SIZE_PRG_SEED = FAEST_PRG_SEED_BYTES<P>;
+ 
+     // Offsets of the various fields in bytes from the start of the packed key.
+     constexpr static std::size_t OFFSET_OWF_INPUT = 0;
+     constexpr static std::size_t OFFSET_OWF_KEY = OFFSET_OWF_INPUT + SIZE_OWF_INPUT;
++    constexpr static std::size_t OFFSET_PRG_SEED = OFFSET_OWF_KEY + SIZE_OWF_KEY;
+ 
+     // Get a span to the whole packed secret key.
+     ALWAYS_INLINE std::span<uint8_t, SIZE> packed_sk() const { return data_; }
+@@ -88,6 +118,13 @@
+         return data_.template subspan<OFFSET_OWF_KEY, SIZE_OWF_KEY>();
+     }
+ 
++    // Get a span to the PRG seed (masked-PRG variants).
++    ALWAYS_INLINE auto prg_seed() const
++        requires(is_owf_with_masked_prg(P::owf_v))
++    {
++        return data_.template subspan<OFFSET_PRG_SEED, SIZE_PRG_SEED>();
++    }
++
+     // Get a span to the AES input block(s) (non-EM).
+     ALWAYS_INLINE auto aes_input() const
+         requires(!is_owf_with_aes_em(P::owf_v))
+@@ -116,7 +153,7 @@
+         return owf_input();
+     }
+ 
+-    static_assert(OFFSET_OWF_KEY + SIZE_OWF_KEY == SIZE,
++    static_assert(OFFSET_PRG_SEED + SIZE_PRG_SEED == SIZE,
+                   "The end of the last field needs to match the end of the packed key.");
+ };
+ 
+@@ -144,11 +181,12 @@
+     // Sizes of the various fields in bytes.
+     constexpr static std::size_t SIZE_OWF_INPUT = FAEST_IV_BYTES<P>;
+     constexpr static std::size_t SIZE_OWF_OUTPUT = OC::OWF_BLOCKS * OC::OWF_BLOCK_SIZE;
++    constexpr static std::size_t SIZE_OWF_MASK = FAEST_MASK_BYTES<P>;
+ 
+     // Offsets of the various fields in bytes from the start of the packed key.
+     constexpr static std::size_t OFFSET_OWF_INPUT = 0;
+     constexpr static std::size_t OFFSET_OWF_OUTPUT = OFFSET_OWF_INPUT + SIZE_OWF_INPUT;
+-    constexpr static std::size_t OFFSET_FIXED_KEY = OFFSET_OWF_OUTPUT + SIZE_OWF_OUTPUT;
++    constexpr static std::size_t OFFSET_OWF_MASK = OFFSET_OWF_OUTPUT + SIZE_OWF_OUTPUT;
+ 
+     // Get a span to the whole packed secret key.
+     ALWAYS_INLINE std::span<uint8_t, SIZE> packed_pk() const { return data_; }
+@@ -162,6 +200,12 @@
+     {
+         return data_.template subspan<OFFSET_OWF_OUTPUT, SIZE_OWF_OUTPUT>();
+     }
++    // Get a span to the public mask C (masked-PRG variants).
++    ALWAYS_INLINE auto owf_mask() const
++        requires(is_owf_with_masked_prg(P::owf_v))
++    {
++        return data_.template subspan<OFFSET_OWF_MASK, SIZE_OWF_MASK>();
++    }
+     // Get a span to the input block(s) (non-EM).
+     ALWAYS_INLINE auto aes_input() const
+         requires(!is_owf_with_aes_em(P::owf_v))
+@@ -176,7 +220,7 @@
+         return owf_input();
+     }
+ 
+-    static_assert(OFFSET_OWF_OUTPUT + SIZE_OWF_OUTPUT == SIZE,
++    static_assert(OFFSET_OWF_MASK + SIZE_OWF_MASK == SIZE,
+                   "The end of the last field needs to match the end of the packed key.");
+ };
+ 
+@@ -203,6 +247,8 @@
+     std::array<typename P::OWF_CONSTS::block_t, P::OWF_CONSTS::OWF_BLOCKS> owf_input;
+     // AES output (OWF output)
+     std::array<typename P::OWF_CONSTS::block_t, P::OWF_CONSTS::OWF_BLOCKS> owf_output;
++    // Public mask C = (masked extended witness) + PRG(seed) (masked-PRG variants only)
++    [[no_unique_address]] faest_mask_t<P> owf_mask;
+ 
+     static public_key unpack(const uint8_t* packed_pk);
+     void pack(uint8_t* packed_pk) const;
+@@ -218,6 +264,8 @@
+     rijndael_round_keys<P::secpar_v> fixed_key_round_keys;
+     // AES output (OWF output)
+     std::array<typename P::OWF_CONSTS::block_t, P::OWF_CONSTS::OWF_BLOCKS> owf_output;
++    // Public mask C = (masked extended witness) + PRG(seed) (masked-PRG variants only)
++    [[no_unique_address]] faest_mask_t<P> owf_mask;
+ 
+     static public_key unpack(const uint8_t* packed_pk);
+     void pack(uint8_t* packed_pk) const;
+@@ -233,9 +281,11 @@
+     public_key<P> pk;
+     // Secret key (AES key)
+     block_secpar<P::secpar_v> sk;
++    // PRG seed (masked-PRG variants only)
++    [[no_unique_address]] faest_prg_seed_t<P> seed;
+     // Expanded AES key
+     aes_round_keys<P::secpar_v> round_keys;
+-    // Extended witness
++    // Committed witness: the extended witness, or (key | seed) for masked-PRG variants
+     std::array<vole_block, P::CONSTS::WITNESS_BLOCKS> witness;
+ 
+     static std::expected<secret_key, std::monostate> unpack(const uint8_t* packed_sk);
+@@ -250,7 +300,9 @@
+     public_key<P> pk;
+     // Secret key (EM key)
+     block_secpar<P::secpar_v> sk;
+-    // Extended witness
++    // PRG seed (masked-PRG variants only)
++    [[no_unique_address]] faest_prg_seed_t<P> seed;
++    // Committed witness: the extended witness, or (key | seed) for masked-PRG variants
+     std::array<vole_block, P::CONSTS::WITNESS_BLOCKS> witness;
+ 
+     static std::expected<secret_key, std::monostate> unpack(const uint8_t* packed_sk);
+diff -ruN -x '*.cpp' src/faest_keys.inc work/faest_keys.inc
+--- src/faest_keys.inc	2026-11-22 20:34:59.000000000 +0000
++++ work/faest_keys.inc	2026-11-22 21:13:02.371735041 +0000
+@@ -5,6 +5,7 @@
+ #include "constants.hpp"
+ #include "faest_keys.hpp"
+ #include "gfsmall.hpp"
++#include "masked_prg.hpp"
+ #include "parameters.hpp"
+ 
+ namespace faest
+@@ -31,6 +32,13 @@
+     // Copy AES output
+     static_assert(sizeof(this->owf_output) == decltype(packed_pk.owf_output())::extent);
+     memcpy(packed_pk.owf_output().data(), &this->owf_output, packed_pk.owf_output().size());
++
++    // Copy the mask C
++    if constexpr (is_owf_with_masked_prg(P::owf_v))
++    {
++        static_assert(sizeof(this->owf_mask) == decltype(packed_pk.owf_mask())::extent);
++        memcpy(packed_pk.owf_mask().data(), this->owf_mask.data(), packed_pk.owf_mask().size());
++    }
+ }
+ 
+ template <typename P>
+@@ -60,6 +68,12 @@
+     // Copy AES output
+     static_assert(sizeof(unpacked.owf_output) == decltype(packed_pk.owf_output())::extent);
+     memcpy(&unpacked.owf_output, packed_pk.owf_output().data(), packed_pk.owf_output().size());
++    // Copy the mask C
++    if constexpr (is_owf_with_masked_prg(P::owf_v))
++    {
++        static_assert(sizeof(unpacked.owf_mask) == decltype(packed_pk.owf_mask())::extent);
++        memcpy(unpacked.owf_mask.data(), packed_pk.owf_mask().data(), packed_pk.owf_mask().size());
++    }
+ 
+     return unpacked;
+ }
+@@ -77,6 +91,13 @@
+     // Copy AES/Rijndael output
+     static_assert(sizeof(this->owf_output) == decltype(packed_pk.owf_output())::extent);
+     memcpy(packed_pk.owf_output().data(), &this->owf_output, packed_pk.owf_output().size());
++
++    // Copy the mask C
++    if constexpr (is_owf_with_masked_prg(P::owf_v))
++    {
++        static_assert(sizeof(this->owf_mask) == decltype(packed_pk.owf_mask())::extent);
++        memcpy(packed_pk.owf_mask().data(), this->owf_mask.data(), packed_pk.owf_mask().size());
++    }
+ }
+ 
+ template <typename P>
+@@ -95,6 +116,13 @@
+     static_assert(sizeof(unpacked.owf_output) == decltype(packed_pk.owf_output())::extent);
+     memcpy(&unpacked.owf_output, packed_pk.owf_output().data(), packed_pk.owf_output().size());
+ 
++    // Copy the mask C
++    if constexpr (is_owf_with_masked_prg(P::owf_v))
++    {
++        static_assert(sizeof(unpacked.owf_mask) == decltype(packed_pk.owf_mask())::extent);
++        memcpy(unpacked.owf_mask.data(), packed_pk.owf_mask().data(), packed_pk.owf_mask().size());
++    }
++
+     // Compute the key schedule of the public fixed key.
+     rijndael_keygen<P::secpar_v>(&unpacked.fixed_key_round_keys, unpacked.fixed_key);
+ 
+@@ -142,6 +170,13 @@
+     memcpy(&unpacked.sk, packed_sk.aes_key().data(), packed_sk.aes_key().size());
+     static_assert(sizeof(unpacked.sk) == decltype(packed_sk.aes_key())::extent);
+ 
++    // Load the PRG seed.
++    if constexpr (is_owf_with_masked_prg(P::owf_v))
++    {
++        static_assert(sizeof(unpacked.seed) == decltype(packed_sk.prg_seed())::extent);
++        memcpy(unpacked.seed.data(), packed_sk.prg_seed().data(), packed_sk.prg_seed().size());
++    }
++
+     // Compute the key schedule of the secret AES key.
+     aes_keygen<P::secpar_v>(&unpacked.round_keys, unpacked.sk);
+ 
+@@ -164,6 +199,13 @@
+     // Load the Even-Mansour key.
+     memcpy(&unpacked.sk, packed_sk.em_key().data(), packed_sk.em_key().size());
+     static_assert(sizeof(unpacked.sk) == decltype(packed_sk.em_key())::extent);
++    // Load the PRG seed.
++    if constexpr (is_owf_with_masked_prg(P::owf_v))
++    {
++        static_assert(sizeof(unpacked.seed) == decltype(packed_sk.prg_seed())::extent);
++        memcpy(unpacked.seed.data(), packed_sk.prg_seed().data(), packed_sk.prg_seed().size());
++    }
++
+     // Compute the key schedule of the public fixed key.
+     rijndael_keygen<P::secpar_v>(&unpacked.pk.fixed_key_round_keys, unpacked.pk.fixed_key);
+ 
+@@ -198,8 +240,20 @@
+ {
+     using OC = P::OWF_CONSTS;
+     using owf_block = OC::block_t;
++    constexpr bool masked = is_owf_with_masked_prg(P::owf_v);
+ 
+-    uint8_t* w_ptr = (uint8_t*)&sk->witness;
++    // With masked PRG, the extended witness is only needed to derive the public mask C; the
++    // committed witness is (key | seed). Otherwise the extended witness is committed directly.
++    std::array<uint8_t, masked ? OC::EXT_WITNESS_BITS / 8 : 1> ext_witness_buf;
++    uint8_t* const w_base = masked ? ext_witness_buf.data() : (uint8_t*)&sk->witness;
++    uint8_t* w_ptr = w_base;
++
++    if constexpr (masked)
++    {
++        // Key generation samples balanced seeds (Sec. 4.3); refuse unbalanced ones.
++        if (!xor_maj_prg<P::secpar_v, P::owf_v>::seed_is_balanced(sk->seed.data()))
++            return false;
++    }
+ 
+     memcpy(w_ptr, &sk->sk, sizeof(sk->sk));
+ 
+@@ -240,7 +294,7 @@
+         }
+     }
+ 
+-    FAEST_ASSERT(w_ptr - (uint8_t*)&sk->witness == OC::OWF_KEY_WITNESS_BITS / 8);
++    FAEST_ASSERT(w_ptr - w_base == OC::OWF_KEY_WITNESS_BITS / 8);
+ 
+     if constexpr (is_owf_with_aes_ecb(P::owf_v))
+     {
+@@ -351,8 +405,29 @@
+     }
+ 
+     w_ptr += (OC::OWF_BLOCKS - 1) * OC::OWF_ENC_WITNESS_BITS_PER_BLOCK / 8;
+-    FAEST_ASSERT(w_ptr - (uint8_t*)&sk->witness == OC::WITNESS_BITS / 8);
+-    memset(w_ptr, 0, sizeof(sk->witness) - OC::WITNESS_BITS / 8);
++    FAEST_ASSERT(w_ptr - w_base == OC::EXT_WITNESS_BITS / 8);
++
++    if constexpr (masked)
++    {
++        // C = (extended witness without the key) + PRG(seed)
++        using PRG = xor_maj_prg<P::secpar_v, P::owf_v>;
++        static_assert(PRG::OUTPUT_BYTES == sizeof(sk->pk.owf_mask));
++        PRG::expand(sk->seed.data(), sk->pk.owf_mask.data());
++        const uint8_t* masked_part = w_base + P::secpar_bytes;
++        for (size_t i = 0; i < PRG::OUTPUT_BYTES; ++i)
++            sk->pk.owf_mask[i] ^= masked_part[i];
++
++        // committed witness = key | seed
++        static_assert(OC::WITNESS_BITS / 8 == sizeof(sk->sk) + sizeof(sk->seed));
++        uint8_t* committed = (uint8_t*)&sk->witness;
++        memcpy(committed, &sk->sk, sizeof(sk->sk));
++        memcpy(committed + sizeof(sk->sk), sk->seed.data(), sizeof(sk->seed));
++        memset(committed + OC::WITNESS_BITS / 8, 0, sizeof(sk->witness) - OC::WITNESS_BITS / 8);
++    }
++    else
++    {
++        memset(w_ptr, 0, sizeof(sk->witness) - OC::WITNESS_BITS / 8);
++    }
+ 
+     if constexpr (is_owf_with_aes_em(P::owf_v))
+     {
+@@ -376,7 +451,16 @@
+ template <typename P> bool faest_seckey(const uint8_t* packed_sk)
+ {
+     secret_key<P> sk;
+-    if constexpr (!is_owf_with_zero_sboxes(P::owf_v))
++    if constexpr (is_owf_with_masked_prg(P::owf_v))
++    {
++        // Rejection sampling for key generation: shrunk key space and a balanced PRG seed.
++        const auto view = packed_sk_view<P>(packed_sk);
++        if constexpr (is_owf_with_shrunk_keyspace(P::owf_v))
++            if ((0x3 & view.owf_key()[0]) == 0x3)
++                return false;
++        return xor_maj_prg<P::secpar_v, P::owf_v>::seed_is_balanced(view.prg_seed().data());
++    }
++    else if constexpr (!is_owf_with_zero_sboxes(P::owf_v))
+         return faest_unpack_secret_key<P>(&sk, packed_sk);
+     else if constexpr (is_owf_with_shrunk_keyspace(P::owf_v))
+         // check that the first two bits of the secret key are not both 1
+@@ -388,8 +472,9 @@
+ template <typename P> bool faest_pubkey(uint8_t* packed_pk_, const uint8_t* packed_sk_)
+ {
+     secret_key<P> sk;
+-    if constexpr (!is_owf_with_zero_sboxes(P::owf_v))
++    if constexpr (!is_owf_with_zero_sboxes(P::owf_v) || is_owf_with_masked_prg(P::owf_v))
+     {
++        // (masked PRG: C depends on all internal states, so compute the full extended witness)
+         return faest_unpack_sk_and_get_pubkey(packed_pk_, packed_sk_, &sk);
+     }
+     else
+diff -ruN -x '*.cpp' src/masked_prg.hpp work/masked_prg.hpp
+--- src/masked_prg.hpp	1970-01-01 00:00:00.000000000 +0000
++++ work/masked_prg.hpp	2026-11-22 21:10:33.617173327 +0000
+@@ -0,0 +1,141 @@
++#ifndef MASKED_PRG_HPP
++#define MASKED_PRG_HPP
++
++// Goldreich PRG with the XOR_a-MAJ_b predicate, used to mask the internal OWF states.
++//
++//   y_j = s[i_{j,0}] + ... + s[i_{j,a-1}] + MAJ(s[i_{j,a}], ..., s[i_{j,a+b-1}])
++//
++// The index sets {i_{j,t}} form a fixed public random hypergraph: every output bit reads a+b
++// distinct seed positions. The hypergraph is derived deterministically from a public constant, so
++// prover and verifier (and every implementation) agree on it without storing it in the keys.
++//
++// NOTE: the hypergraph generator below (SplitMix64 + rejection sampling) is a self-contained,
++// portable choice for prototyping. A specification should fix the derivation, e.g. via SHAKE with a
++// domain separator.
++
++#include "constants.hpp"
++#include "parameters.hpp"
++
++#include <array>
++#include <bit>
++#include <cstdint>
++#include <cstring>
++
++namespace faest
++{
++
++template <secpar S, owf O>
++    requires(is_owf_with_masked_prg(O))
++struct xor_maj_prg
++{
++    using PRM = masked_prg_params<S, O>;
++    using OC = OWF_CONSTANTS<S, O>;
++
++    constexpr static std::size_t SEED_BITS = PRM::SEED_BITS;
++    constexpr static std::size_t SEED_BYTES = SEED_BITS / 8;
++    constexpr static std::size_t XOR_ARITY = PRM::XOR_ARITY;
++    constexpr static std::size_t MAJ_ARITY = PRM::MAJ_ARITY;
++    constexpr static std::size_t ARITY = XOR_ARITY + MAJ_ARITY;
++    // Number of output bits = number of masked extended-witness bits.
++    constexpr static std::size_t OUTPUT_BITS = OC::MASKED_BITS;
++    constexpr static std::size_t OUTPUT_BYTES = (OUTPUT_BITS + 7) / 8;
++
++    static_assert(SEED_BITS <= (1u << 16), "indices are stored as uint16_t");
++    static_assert(ARITY <= SEED_BITS, "need at least ARITY distinct seed positions");
++
++    // Row j holds the XOR_ARITY linear positions followed by the MAJ_ARITY majority positions.
++    using index_table_t = std::array<std::array<uint16_t, ARITY>, OUTPUT_BITS>;
++
++    static const index_table_t& index_table()
++    {
++        static const index_table_t table = make_index_table();
++        return table;
++    }
++
++    // Expand the seed (SEED_BYTES bytes, bits LSB-first) into OUTPUT_BITS bits, packed LSB-first.
++    static void expand(const uint8_t* seed, uint8_t* out)
++    {
++        const auto& table = index_table();
++        std::memset(out, 0, OUTPUT_BYTES);
++        for (std::size_t j = 0; j < OUTPUT_BITS; ++j)
++        {
++            const auto& idx = table[j];
++            unsigned int y = 0;
++            for (std::size_t t = 0; t < XOR_ARITY; ++t)
++                y ^= seed_bit(seed, idx[t]);
++            unsigned int weight = 0;
++            for (std::size_t t = 0; t < MAJ_ARITY; ++t)
++                weight += seed_bit(seed, idx[XOR_ARITY + t]);
++            y ^= (weight > MAJ_ARITY / 2) ? 1 : 0;
++            out[j / 8] |= static_cast<uint8_t>(y << (j % 8));
++        }
++    }
++
++    // The seed must have Hamming weight exactly SEED_BITS / 2 (counters the common-bias attacks on
++    // XOR-MAJ, see Sec. 4.3). Key generation enforces this by rejection sampling.
++    static bool seed_is_balanced(const uint8_t* seed)
++    {
++        std::size_t weight = 0;
++        for (std::size_t i = 0; i < SEED_BYTES; ++i)
++            weight += std::popcount(seed[i]);
++        return weight == SEED_BITS / 2;
++    }
++
++  private:
++    static unsigned int seed_bit(const uint8_t* seed, std::size_t i)
++    {
++        return (seed[i / 8] >> (i % 8)) & 1;
++    }
++
++    struct splitmix64
++    {
++        uint64_t state;
++        uint64_t next()
++        {
++            uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
++            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
++            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
++            return z ^ (z >> 31);
++        }
++        // Uniform in [0, n) by rejection sampling.
++        uint64_t uniform(uint64_t n)
++        {
++            const uint64_t limit = (UINT64_MAX / n) * n;
++            uint64_t r;
++            do
++                r = next();
++            while (r >= limit);
++            return r % n;
++        }
++    };
++
++    static index_table_t make_index_table()
++    {
++        // Domain-separated by the PRG shape, so different parameter sets get unrelated graphs.
++        splitmix64 rng{0x464145535450524bULL ^ (uint64_t(SEED_BITS) << 32) ^
++                       (uint64_t(OUTPUT_BITS) << 16) ^ (uint64_t(XOR_ARITY) << 8) ^
++                       uint64_t(MAJ_ARITY)};
++        index_table_t table{};
++        for (std::size_t j = 0; j < OUTPUT_BITS; ++j)
++        {
++            for (std::size_t t = 0; t < ARITY; ++t)
++            {
++                uint16_t candidate;
++                bool fresh;
++                do
++                {
++                    candidate = static_cast<uint16_t>(rng.uniform(SEED_BITS));
++                    fresh = true;
++                    for (std::size_t u = 0; u < t; ++u)
++                        fresh &= (table[j][u] != candidate);
++                } while (!fresh);
++                table[j][t] = candidate;
++            }
++        }
++        return table;
++    }
++};
++
++} // namespace faest
++
++#endif
+diff -ruN -x '*.cpp' src/meson.build work/meson.build
+--- src/meson.build	2026-11-22 20:34:59.000000000 +0000
++++ work/meson.build	2026-11-22 21:12:06.414357020 +0000
+@@ -106,6 +106,7 @@
+   'owf_proof_v2_em.cpp',
+   'owf_proof_v3.cpp',
+   'owf_proof_v3_em.cpp',
++  'owf_proof_v3_masked.cpp',
+   'polynomials_constants.cpp',
+   'sha3/KeccakHash-times4.c',
+   'sha3/KeccakSponge-times4.c',
+diff -ruN -x '*.cpp' src/owf_proof.inc work/owf_proof.inc
+--- src/owf_proof.inc	2026-11-22 20:34:59.000000000 +0000
++++ work/owf_proof.inc	2026-11-22 21:11:58.029645878 +0000
+@@ -5,6 +5,7 @@
+ #include "constants.hpp"
+ #include "faest_keys.hpp"
+ #include "owf_proof.hpp"
++#include "owf_proof_masked.inc"
+ #include "owf_proof_tools.hpp"
+ #include "parameters.hpp"
+ #include "quicksilver.hpp"
+@@ -109,42 +110,56 @@
+     constexpr auto S = P::secpar_v;
+     constexpr auto O = P::owf_v;
+ 
+-    if constexpr (is_owf_with_witness_bits_check(P::owf_v))
++    if constexpr (is_owf_with_masked_prg(O))
+     {
+-        zk::witness_bit_check_constraint(state, OC::WITNESS_BITS);
++        // Only (key | seed) is committed; the states are reconstructed from PRG(seed) + C.
++        if constexpr (is_owf_with_aes_ecb(O))
++            zk::masked::owf_constraints<QS, O>(state, pk->owf_input.data(),
++                                               pk->owf_output.data(), pk->owf_mask.data(),
++                                               nullptr);
++        else
++            zk::masked::owf_constraints<QS, O>(state, nullptr, pk->owf_output.data(),
++                                               pk->owf_mask.data(), &pk->fixed_key_round_keys);
+     }
+-
+-    if constexpr (is_owf_with_shrunk_keyspace(P::owf_v))
++    else
+     {
+-        zk::shrunk_keyspace_constraint(state);
+-    }
++        if constexpr (is_owf_with_witness_bits_check(P::owf_v))
++        {
++            zk::witness_bit_check_constraint(state, OC::WITNESS_BITS);
++        }
+ 
+-    auto round_key_bits =
+-        state->template const_gf2_array<8 * OC::OWF_BLOCK_SIZE*(OC::OWF_ROUNDS + 1)>();
+-    auto round_key_bytes =
+-        state->template const_gfsecpar_array<OC::OWF_BLOCK_SIZE*(OC::OWF_ROUNDS + 1)>();
+-    auto round_key_bytes_sq =
+-        state->template const_gfsecpar_array<OC::OWF_BLOCK_SIZE*(OC::OWF_ROUNDS + 1)>();
+-    if constexpr (is_owf_with_aes_ecb(O))
+-    {
+-        zk::key_sched_constraints<QS, O>(state, round_key_bits, round_key_bytes,
+-                                         round_key_bytes_sq);
+-        for (size_t i = 0; i < OC::OWF_BLOCKS; ++i)
++        if constexpr (is_owf_with_shrunk_keyspace(P::owf_v))
+         {
+-            zk::enc_constraints<QS, O>(state, round_key_bits, round_key_bytes, round_key_bytes_sq,
+-                                       i, pk->owf_input[i], pk->owf_output[i]);
++            zk::shrunk_keyspace_constraint(state);
++        }
++
++        auto round_key_bits =
++            state->template const_gf2_array<8 * OC::OWF_BLOCK_SIZE*(OC::OWF_ROUNDS + 1)>();
++        auto round_key_bytes =
++            state->template const_gfsecpar_array<OC::OWF_BLOCK_SIZE*(OC::OWF_ROUNDS + 1)>();
++        auto round_key_bytes_sq =
++            state->template const_gfsecpar_array<OC::OWF_BLOCK_SIZE*(OC::OWF_ROUNDS + 1)>();
++        if constexpr (is_owf_with_aes_ecb(O))
++        {
++            zk::key_sched_constraints<QS, O>(state, round_key_bits, round_key_bytes,
++                                             round_key_bytes_sq);
++            for (size_t i = 0; i < OC::OWF_BLOCKS; ++i)
++            {
++                zk::enc_constraints<QS, O>(state, round_key_bits, round_key_bytes, round_key_bytes_sq,
++                                           i, pk->owf_input[i], pk->owf_output[i]);
++            }
++        }
++        else if constexpr (is_owf_with_aes_em(O))
++        {
++            zk::load_fixed_round_key<QS, O>(state, round_key_bits, round_key_bytes, round_key_bytes_sq,
++                                            &pk->fixed_key_round_keys);
++            zk::enc_constraints<QS, O>(state, round_key_bits, round_key_bytes, round_key_bytes_sq, 0,
++                                       zk::owf_block<S, O>::set_low32(0), pk->owf_output[0]);
++        }
++        else
++        {
++            static_assert(false, "unsupported OWF");
+         }
+-    }
+-    else if constexpr (is_owf_with_aes_em(O))
+-    {
+-        zk::load_fixed_round_key<QS, O>(state, round_key_bits, round_key_bytes, round_key_bytes_sq,
+-                                        &pk->fixed_key_round_keys);
+-        zk::enc_constraints<QS, O>(state, round_key_bits, round_key_bytes, round_key_bytes_sq, 0,
+-                                   zk::owf_block<S, O>::set_low32(0), pk->owf_output[0]);
+-    }
+-    else
+-    {
+-        static_assert(false, "unsupported OWF");
+     }
+ }
+ 
+diff -ruN -x '*.cpp' src/owf_proof_masked.inc work/owf_proof_masked.inc
+--- src/owf_proof_masked.inc	1970-01-01 00:00:00.000000000 +0000
++++ work/owf_proof_masked.inc	2026-11-23 11:21:09.347739485 +0000
+@@ -0,0 +1,519 @@
++#ifndef OWF_PROOF_MASKED_INC
++#define OWF_PROOF_MASKED_INC
++
++// Constraint system for the masked-PRG variant ("Smaller VOLEitH Proofs and Signatures With
++// Additional PRG Assumption").
++//
++// Committed witness:  key (lambda bits) | seed (n bits).
++// Public mask:        C = w_ext[lambda..] + PRG(seed), where w_ext is the usual per-round FAEST
++//                     extended witness (key-schedule S-box words and the encryption states after
++//                     ShiftRows o SubBytes for rounds 1..R-1).
++//
++// Every masked extended-witness bit is reconstructed inside QuickSilver as
++//     w_ext[lambda + j] = PRG(seed)_j + C_j,
++// a polynomial of degree D = deg(MAJ_b) in the committed bits, and then fed into the standard
++// per-round S-box checks  x^2 * y = x  and  x * y^2 = y  (y = x^-1, zero allowed).  The
++// constraint degree is therefore 2D.
++//
++// Implementation note: the paper writes the relation as z = x + y + C with x the S-box input.
++// Here the mask is applied directly to the committed-state bits (C = z + y). Both are one-time
++// pads by y of a key-dependent value (they differ by the key-dependent x), but this form keeps
++// every reconstructed bit at degree D regardless of how x is computed.
++
++#include "aes_defs.hpp"
++#include "constants.hpp"
++#include "masked_prg.hpp"
++#include "owf_proof_tools.hpp"
++#include "parameters.hpp"
++#include "quicksilver.hpp"
++
++#include <span>
++
++namespace faest::zk::masked
++{
++
++// NOTE: all arithmetic here uses quicksilver_gfsecpar, also for values that are bits. The
++// QuickSilver framework only supports products of quicksilver_gfsecpar values (gf2 x gf2 is not
++// implemented for the prover), and a bit embedded in GF(2^lambda) behaves identically.
++
++template <typename QS, std::size_t D> using qbit_t = quicksilver_gfsecpar<QS, D>;
++
++// Raise the degree of a QuickSilver value to D (no-op if it already has degree D).
++template <std::size_t D, typename QS, std::size_t deg>
++inline quicksilver_gfsecpar<QS, D> lift(const quicksilver_gfsecpar<QS, deg>& x)
++{
++    static_assert(deg <= D);
++    if constexpr (deg == D)
++        return x;
++    else
++        return quicksilver_gfsecpar<QS, D>(x);
++}
++
++// Prefix values of the elementary symmetric polynomial sigma_K:
++//   out[j] = sigma_K(x[0], ..., x[j-1])   for j = 0, ..., B.
++// Computed with sigma_K(x_0..x_j) = sigma_K(x_0..x_{j-1}) + x_j * sigma_{K-1}(x_0..x_{j-1}),
++// which keeps the exact degree K in the type.
++template <std::size_t K, typename QS, std::size_t B>
++inline std::array<qbit_t<QS, K>, B + 1> esym_prefixes(const QS* state,
++                                                       const std::array<qbit_t<QS, 1>, B>& x)
++{
++    static_assert(K >= 1 && K <= B);
++    auto out = state->template const_gfsecpar_array<B + 1, K>();
++    if constexpr (K == 1)
++    {
++        for (std::size_t j = 1; j <= B; ++j)
++            out[j] = out[j - 1] + x[j - 1];
++    }
++    else
++    {
++        const auto prev = esym_prefixes<K - 1, QS, B>(state, x);
++        for (std::size_t j = K; j <= B; ++j)
++        {
++            const qbit_t<QS, K> term = x[j - 1] * prev[j - 1];
++            out[j] = (j == K) ? term : out[j - 1] + term;
++        }
++    }
++    return out;
++}
++
++// acc += MAJ_B(x) using its ANF  MAJ_B = sum_{k : maj_anf_coeff(B, k)} sigma_k.
++template <std::size_t K, std::size_t D, typename QS, std::size_t B>
++inline void add_maj_terms(const QS* state, qbit_t<QS, D>& acc,
++                          const std::array<qbit_t<QS, 1>, B>& x)
++{
++    if constexpr (K <= B)
++    {
++        if constexpr (maj_anf_coeff(B, K))
++        {
++            static_assert(K <= D);
++            acc = acc + lift<D>(esym_prefixes<K, QS, B>(state, x)[B]);
++        }
++        add_maj_terms<K + 1, D, QS, B>(state, acc, x);
++    }
++}
++
++// View of the extended witness inside QuickSilver: committed key bits as they are, every other
++// bit reconstructed as PRG(seed)_j + C_j.
++template <typename QS, owf O> struct masked_witness
++{
++    constexpr static secpar S = QS::secpar_v;
++    using OC = OWF_CONSTANTS<S, O>;
++    using PRG = xor_maj_prg<S, O>;
++    constexpr static std::size_t D = OC::WITNESS_BIT_DEGREE;
++    constexpr static std::size_t KEY_BITS = secpar_to_bits(S);
++    // The seed directly follows the key in the committed witness.
++    constexpr static std::size_t SEED_OFFSET = KEY_BITS;
++
++    using bit_t = qbit_t<QS, D>;
++
++    const QS* state;
++    const uint8_t* mask; // C, OC::MASKED_BITS bits packed LSB-first
++
++    qbit_t<QS, 1> committed_bit(std::size_t i) const
++    {
++        return qbit_t<QS, 1>(state->get_witness_bit(i));
++    }
++
++    // Committed key bit, lifted to degree D.
++    bit_t key_bit(std::size_t i) const
++    {
++        FAEST_ASSERT(i < KEY_BITS);
++        return lift<D>(committed_bit(i));
++    }
++
++    // j-th PRG output bit evaluated on the committed seed (degree D).
++    bit_t prg_bit(std::size_t j) const
++    {
++        const auto& idx = PRG::index_table()[j];
++        auto linear = committed_bit(SEED_OFFSET + idx[0]);
++        for (std::size_t t = 1; t < PRG::XOR_ARITY; ++t)
++            linear = linear + committed_bit(SEED_OFFSET + idx[t]);
++
++        auto maj_in = state->template const_gfsecpar_array<PRG::MAJ_ARITY, 1>();
++        for (std::size_t t = 0; t < PRG::MAJ_ARITY; ++t)
++            maj_in[t] = committed_bit(SEED_OFFSET + idx[PRG::XOR_ARITY + t]);
++
++        bit_t acc = lift<D>(linear);
++        add_maj_terms<1, D, QS, PRG::MAJ_ARITY>(state, acc, maj_in);
++        return acc;
++    }
++
++    // Bit `i` of the (uncommitted) extended witness.
++    bit_t bit(std::size_t i) const
++    {
++        if (i < KEY_BITS)
++            return key_bit(i);
++        const std::size_t j = i - KEY_BITS;
++        FAEST_ASSERT(j < OC::MASKED_BITS);
++        return prg_bit(j) + poly1::load(mask[j / 8], j % 8);
++    }
++};
++
++template <typename QS, typename OC, std::size_t D>
++using round_key_bits_t = std::array<qbit_t<QS, D>, 8 * OC::OWF_BLOCK_SIZE*(OC::OWF_ROUNDS + 1)>;
++
++template <typename QS, std::size_t D> using byte_bits_t = std::array<qbit_t<QS, D>, 8>;
++
++// Combine 8 bits into the GF(2^8) subfield element sum_j bit_j * beta^j.
++template <typename QS, std::size_t D> inline qbit_t<QS, D> combine_8(const qbit_t<QS, D>* bits)
++{
++    constexpr secpar S = QS::secpar_v;
++    qbit_t<QS, D> out = bits[0];
++    for (std::size_t j = 1; j < 8; ++j)
++        out = out + poly_secpar<S>::from_8_byte(static_cast<uint8_t>(1u << j)) * bits[j];
++    return out;
++}
++
++// Squaring in GF(2^8) is linear on the bits (same formulas as square_8_bits).
++template <typename QS, std::size_t D>
++inline void square_8(qbit_t<QS, D>* y, const qbit_t<QS, D>* x)
++{
++    y[7] = x[6] + x[7];
++    y[0] = x[0] + x[4] + x[6];
++    y[1] = x[4] + y[7];
++    y[2] = x[1] + x[5];
++    y[3] = x[4] + x[5] + y[7];
++    y[4] = x[2] + x[4] + x[7];
++    y[5] = x[5] + x[6];
++    y[6] = x[3] + x[5];
++}
++
++// Add the two constraints x^2 * y = x and x * y^2 = y (i.e. x * y = 1, or x = y = 0) for S-box
++// input x given as bits and (pre-affine) S-box output y given as bits.
++template <typename QS, std::size_t D>
++inline void add_sbox_constraints(QS* state, const qbit_t<QS, D>* x_bits,
++                                 const qbit_t<QS, D>* y_bits)
++{
++    auto sq = state->template const_gfsecpar_array<8, D>();
++    const auto x = combine_8<QS, D>(x_bits);
++    square_8<QS, D>(sq.data(), x_bits);
++    const auto x_sq = combine_8<QS, D>(sq.data());
++    const auto y = combine_8<QS, D>(y_bits);
++    square_8<QS, D>(sq.data(), y_bits);
++    const auto y_sq = combine_8<QS, D>(sq.data());
++    state->add_constraint(x_sq * y + x);
++    state->add_constraint(x * y_sq + y);
++}
++
++// Inverse affine map of the AES S-box on bits: b_i = a_{i+2} + a_{i+5} + a_{i+7} + 0x05_i.
++template <typename QS, std::size_t D>
++inline void inverse_sbox_affine(qbit_t<QS, D>* out, const qbit_t<QS, D>* in)
++{
++    for (std::size_t i = 0; i < 8; ++i)
++    {
++        out[i] = in[(i + 2) % 8] + in[(i + 5) % 8] + in[(i + 7) % 8];
++        if (i == 0 || i == 2)
++            out[i] = out[i] + poly1::set_one();
++    }
++}
++
++// MixColumns followed by AddRoundKey on bits (same formulas as
++// bitwise_mix_columns_and_add_roundkey_inplace).
++template <secpar S, owf O, typename QS, std::size_t D>
++inline void mix_columns_and_add_roundkey(
++    const QS* state,
++    std::array<byte_bits_t<QS, D>, OWF_CONSTANTS<S, O>::OWF_BLOCK_SIZE>& st,
++    const qbit_t<QS, D>* round_key_bits)
++{
++    constexpr auto NUM_COLS_ = OWF_CONSTANTS<S, O>::OWF_BLOCK_SIZE / 4;
++    std::array<byte_bits_t<QS, D>, 4> a, b;
++    a.fill(state->template const_gfsecpar_array<8, D>());
++    b = a;
++    for (std::size_t col_j = 0; col_j < NUM_COLS_; ++col_j)
++    {
++        const std::size_t col_byte_offset = col_j * 4;
++        const std::size_t col_bit_offset = col_j * 32;
++        std::copy_n(&st[col_byte_offset], 4, a.begin());
++        for (std::size_t row_k = 0; row_k < 4; ++row_k)
++        {
++            // b = 2 * a in GF(2^8)
++            b[row_k][0] = a[row_k][7];
++            b[row_k][1] = a[row_k][0] + a[row_k][7];
++            b[row_k][2] = a[row_k][1];
++            b[row_k][3] = a[row_k][2] + a[row_k][7];
++            b[row_k][4] = a[row_k][3] + a[row_k][7];
++            b[row_k][5] = a[row_k][4];
++            b[row_k][6] = a[row_k][5];
++            b[row_k][7] = a[row_k][6];
++        }
++        for (std::size_t bit_i = 0; bit_i < 8; ++bit_i)
++        {
++            st[col_byte_offset][bit_i] = round_key_bits[col_bit_offset + bit_i] + b[0][bit_i] +
++                                         a[3][bit_i] + a[2][bit_i] + b[1][bit_i] + a[1][bit_i];
++            st[col_byte_offset + 1][bit_i] = round_key_bits[col_bit_offset + bit_i + 8] +
++                                             b[1][bit_i] + a[0][bit_i] + a[3][bit_i] +
++                                             b[2][bit_i] + a[2][bit_i];
++            st[col_byte_offset + 2][bit_i] = round_key_bits[col_bit_offset + bit_i + 16] +
++                                             b[2][bit_i] + a[1][bit_i] + a[0][bit_i] +
++                                             b[3][bit_i] + a[3][bit_i];
++            st[col_byte_offset + 3][bit_i] = round_key_bits[col_bit_offset + bit_i + 24] +
++                                             b[3][bit_i] + a[2][bit_i] + a[1][bit_i] +
++                                             b[0][bit_i] + a[0][bit_i];
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------------------------
++// Key schedule (AES): same structure as owf_proof_key_sched.inc, on masked witness bits.
++// ---------------------------------------------------------------------------------------------
++
++template <typename QS, owf O>
++void key_sched_fwd(const masked_witness<QS, O>& w,
++                   round_key_bits_t<QS, OWF_CONSTANTS<QS::secpar_v, O>,
++                                    OWF_CONSTANTS<QS::secpar_v, O>::WITNESS_BIT_DEGREE>& out)
++{
++    constexpr secpar S = QS::secpar_v;
++    for (std::size_t bit_i = 0; bit_i < secpar_to_bits(S); ++bit_i)
++        out[bit_i] = w.key_bit(bit_i);
++
++    // current index in the extended witness
++    std::size_t i_wd = secpar_to_bits(S);
++    for (std::size_t word_j = N_WD<S>; word_j < 4 * (AES_ROUNDS<S> + 1); ++word_j)
++    {
++        if (word_j % N_WD<S> == 0 || (N_WD<S> > 6 && word_j % N_WD<S> == 4))
++        {
++            for (std::size_t bit_i = 0; bit_i < 32; ++bit_i)
++                out[32 * word_j + bit_i] = w.bit(i_wd + bit_i);
++            i_wd += 32;
++        }
++        else
++        {
++            for (std::size_t bit_i = 0; bit_i < 32; ++bit_i)
++                out[32 * word_j + bit_i] =
++                    out[32 * (word_j - N_WD<S>)+bit_i] + out[32 * (word_j - 1) + bit_i];
++        }
++    }
++}
++
++template <typename QS, owf O>
++void key_sched_constraints(
++    QS* state, const masked_witness<QS, O>& w,
++    const round_key_bits_t<QS, OWF_CONSTANTS<QS::secpar_v, O>,
++                           OWF_CONSTANTS<QS::secpar_v, O>::WITNESS_BIT_DEGREE>& round_key_bits)
++{
++    constexpr secpar S = QS::secpar_v;
++    using OC = OWF_CONSTANTS<S, O>;
++    constexpr std::size_t D = OC::WITNESS_BIT_DEGREE;
++
++    std::size_t i_wd = 0;         // bit offset of the round-key word that was xored in
++    std::size_t i_rcon = 0;       // round constant index
++    bool remove_rcon = true;      // for 256 bit, every second word has no round constant
++    std::size_t i_in = 4 * (N_WD<S> - 1); // byte index of the S-box input word in the round keys
++    bool rotate_word = true;      // for 256 bit we only rotate every second time
++
++    auto sbox_out = state->template const_gfsecpar_array<8, D>();
++    auto inv_out = state->template const_gfsecpar_array<8, D>();
++    auto in_bits = state->template const_gfsecpar_array<8, D>();
++
++    for (std::size_t sbox_j = 0; sbox_j < OC::OWF_KEY_SCHEDULE_SBOXES; ++sbox_j)
++    {
++        // S-box output: witness word minus the word that was xored in (and the round constant)
++        for (std::size_t bit_i = 0; bit_i < 8; ++bit_i)
++            sbox_out[bit_i] = w.bit(secpar_to_bits(S) + sbox_j * 8 + bit_i) +
++                              round_key_bits[i_wd + 8 * (sbox_j % 4) + bit_i];
++        if (sbox_j % 4 == 0 && remove_rcon)
++        {
++            for (std::size_t bit_i = 0; bit_i < 8; ++bit_i)
++                if ((aes_round_constants[i_rcon] >> bit_i) & 1)
++                    sbox_out[bit_i] = sbox_out[bit_i] + poly1::set_one();
++            ++i_rcon;
++        }
++        inverse_sbox_affine<QS, D>(inv_out.data(), sbox_out.data());
++
++        // S-box input: byte of the previous round key word (rotated for RotWord)
++        const std::size_t row_k = sbox_j % 4;
++        const std::size_t in_byte = rotate_word ? i_in + (row_k + 1) % 4 : i_in + row_k;
++        for (std::size_t bit_i = 0; bit_i < 8; ++bit_i)
++            in_bits[bit_i] = round_key_bits[8 * in_byte + bit_i];
++
++        add_sbox_constraints<QS, D>(state, in_bits.data(), inv_out.data());
++
++        if (sbox_j % 4 == 3)
++        {
++            if (S == secpar::s192)
++            {
++                i_wd += 192;
++                i_in += 24;
++            }
++            else
++            {
++                i_wd += 128;
++                i_in += 16;
++                if (S == secpar::s256)
++                {
++                    remove_rcon = !remove_rcon;
++                    rotate_word = !rotate_word;
++                }
++            }
++        }
++    }
++}
++
++// Round keys of the public fixed key (EM), with the secret EM key baked into round key 0.
++template <typename QS, owf O>
++void load_fixed_round_key(
++    const QS* state, const masked_witness<QS, O>& w,
++    round_key_bits_t<QS, OWF_CONSTANTS<QS::secpar_v, O>,
++                     OWF_CONSTANTS<QS::secpar_v, O>::WITNESS_BIT_DEGREE>& round_key_bits,
++    const rijndael_round_keys<QS::secpar_v>* fixed_key)
++{
++    constexpr secpar S = QS::secpar_v;
++    using OC = OWF_CONSTANTS<S, O>;
++    constexpr std::size_t D = OC::WITNESS_BIT_DEGREE;
++    const uint8_t* rk_bytes = reinterpret_cast<const uint8_t*>(fixed_key);
++
++    for (std::size_t byte_j = 0; byte_j < OC::OWF_BLOCK_SIZE * (OC::OWF_ROUNDS + 1); ++byte_j)
++    {
++        for (std::size_t bit_i = 0; bit_i < 8; ++bit_i)
++        {
++            const auto c = poly1::load(rk_bytes[byte_j], bit_i);
++            if (byte_j < OC::OWF_BLOCK_SIZE)
++                round_key_bits[8 * byte_j + bit_i] = w.key_bit(8 * byte_j + bit_i) + c;
++            else
++                round_key_bits[8 * byte_j + bit_i] = qbit_t<QS, D>(c, state);
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------------------------
++// Encryption: one pair of S-box constraints per S-box, R rounds.
++// ---------------------------------------------------------------------------------------------
++
++template <typename QS, owf O>
++void enc_constraints(
++    QS* state, const masked_witness<QS, O>& w,
++    const round_key_bits_t<QS, OWF_CONSTANTS<QS::secpar_v, O>,
++                           OWF_CONSTANTS<QS::secpar_v, O>::WITNESS_BIT_DEGREE>& round_key_bits,
++    std::size_t block_num, const owf_block<QS::secpar_v, O>& in,
++    const owf_block<QS::secpar_v, O>& out)
++{
++    constexpr secpar S = QS::secpar_v;
++    using OC = OWF_CONSTANTS<S, O>;
++    constexpr std::size_t D = OC::WITNESS_BIT_DEGREE;
++    constexpr std::size_t BS = OC::OWF_BLOCK_SIZE;
++    using state_bits_t = std::array<byte_bits_t<QS, D>, BS>;
++
++    // Extended-witness offset of the states of this block (same layout as faest_compute_witness).
++    std::size_t witness_bit_offset =
++        OC::OWF_KEY_WITNESS_BITS + block_num * OC::OWF_ENC_WITNESS_BITS_PER_BLOCK;
++
++    state_bits_t sbox_in;   // S-box inputs of the current round (state positions)
++    state_bits_t sbox_out;  // ShiftRows(SubBytes(sbox_in))
++    state_bits_t inv_bits;  // S-box output before the affine map, back in state positions
++    const auto zero = state->template const_gfsecpar_array<8, D>();
++    sbox_in.fill(zero);
++    sbox_out.fill(zero);
++    inv_bits.fill(zero);
++
++    // AddRoundKey with the input block
++    const uint8_t* in_bytes = reinterpret_cast<const uint8_t*>(&in);
++    for (std::size_t byte_j = 0; byte_j < BS; ++byte_j)
++        for (std::size_t bit_i = 0; bit_i < 8; ++bit_i)
++            sbox_in[byte_j][bit_i] = round_key_bits[8 * byte_j + bit_i] +
++                                     poly1::load_offset8(&in_bytes[byte_j], bit_i);
++
++    for (std::size_t round_j = 1; round_j <= OC::OWF_ROUNDS; ++round_j)
++    {
++        if (round_j < OC::OWF_ROUNDS)
++        {
++            // reconstructed from PRG(seed) + C
++            for (std::size_t byte_j = 0; byte_j < BS; ++byte_j)
++                for (std::size_t bit_i = 0; bit_i < 8; ++bit_i)
++                    sbox_out[byte_j][bit_i] = w.bit(witness_bit_offset + 8 * byte_j + bit_i);
++            witness_bit_offset += 8 * BS;
++        }
++        else
++        {
++            // last round, computed backwards from the output and the last round key
++            const auto* last_round_key_bits = &round_key_bits[8 * BS * OC::OWF_ROUNDS];
++            const uint8_t* out_bytes = reinterpret_cast<const uint8_t*>(&out);
++            for (std::size_t byte_j = 0; byte_j < BS; ++byte_j)
++                for (std::size_t bit_i = 0; bit_i < 8; ++bit_i)
++                {
++                    sbox_out[byte_j][bit_i] = last_round_key_bits[8 * byte_j + bit_i] +
++                                              poly1::load_offset8(&out_bytes[byte_j], bit_i);
++                    if constexpr (is_owf_with_aes_em(O))
++                        // EM: output = E(k) + k
++                        sbox_out[byte_j][bit_i] =
++                            sbox_out[byte_j][bit_i] + w.key_bit(8 * byte_j + bit_i);
++                }
++        }
++
++        // undo ShiftRows and the S-box affine map, so inv_bits[pos] = sbox_in[pos]^-1
++        for (std::size_t col_j = 0; col_j < NUM_COLS<S, O>; ++col_j)
++            for (std::size_t row_k = 0; row_k < 4; ++row_k)
++            {
++                const std::size_t in_index = 4 * col_j + row_k;
++                const std::size_t pos = shift_rows_perm<S, O>(row_k, col_j);
++                inverse_sbox_affine<QS, D>(inv_bits[pos].data(), sbox_out[in_index].data());
++            }
++
++        for (std::size_t byte_j = 0; byte_j < BS; ++byte_j)
++            add_sbox_constraints<QS, D>(state, sbox_in[byte_j].data(), inv_bits[byte_j].data());
++
++        if (round_j < OC::OWF_ROUNDS)
++        {
++            // MixColumns and AddRoundKey give the next S-box inputs
++            sbox_in = sbox_out;
++            mix_columns_and_add_roundkey<S, O, QS, D>(state, sbox_in,
++                                                       &round_key_bits[8 * BS * round_j]);
++        }
++    }
++}
++
++// Entry point: all constraints for the masked-PRG OWF relation.
++//
++// - `in`, `out`: OWF_BLOCKS input / output blocks (`in` is ignored for EM)
++// - `mask`: the public mask C (OC::MASKED_BITS bits)
++// - `fixed_key`: expanded public fixed key (EM only, nullptr otherwise)
++template <typename QS, owf O>
++void owf_constraints(QS* state, const owf_block<QS::secpar_v, O>* in,
++                     const owf_block<QS::secpar_v, O>* out, const uint8_t* mask,
++                     const rijndael_round_keys<QS::secpar_v>* fixed_key)
++{
++    constexpr secpar S = QS::secpar_v;
++    using OC = OWF_CONSTANTS<S, O>;
++    constexpr std::size_t D = OC::WITNESS_BIT_DEGREE;
++    static_assert(QS::max_degree >= OC::QS_DEGREE);
++
++    // committed witness (key | seed) consists of bits
++    if constexpr (is_owf_with_witness_bits_check(O))
++    {
++        for (std::size_t i = 0; i < OC::WITNESS_BITS; ++i)
++            state->add_bit_constraint(quicksilver_gfsecpar<QS>(state->get_witness_bit(i)));
++    }
++    if constexpr (is_owf_with_shrunk_keyspace(O))
++    {
++        const auto k0 = quicksilver_gfsecpar<QS>(state->get_witness_bit(0));
++        const auto k1 = quicksilver_gfsecpar<QS>(state->get_witness_bit(1));
++        state->add_constraint(k0 * k1);
++    }
++
++    const masked_witness<QS, O> w{state, mask};
++    auto round_key_bits =
++        state->template const_gfsecpar_array<8 * OC::OWF_BLOCK_SIZE*(OC::OWF_ROUNDS + 1), D>();
++
++    if constexpr (is_owf_with_aes_ecb(O))
++    {
++        key_sched_fwd<QS, O>(w, round_key_bits);
++        key_sched_constraints<QS, O>(state, w, round_key_bits);
++        for (std::size_t i = 0; i < OC::OWF_BLOCKS; ++i)
++            enc_constraints<QS, O>(state, w, round_key_bits, i, in[i], out[i]);
++    }
++    else if constexpr (is_owf_with_aes_em(O))
++    {
++        static_assert(OC::OWF_BLOCKS == 1);
++        load_fixed_round_key<QS, O>(state, w, round_key_bits, fixed_key);
++        const auto zero_block = owf_block<S, O>::set_low32(0);
++        enc_constraints<QS, O>(state, w, round_key_bits, 0, zero_block, out[0]);
++        (void)in;
++    }
++    else
++    {
++        static_assert(false, "unsupported OWF");
++    }
++}
++
++} // namespace faest::zk::masked
++
++#endif
+diff -ruN -x '*.cpp' src/parameters.hpp work/parameters.hpp
+--- src/parameters.hpp	2026-11-22 20:34:59.000000000 +0000
++++ work/parameters.hpp	2026-11-22 21:09:57.472142500 +0000
+@@ -41,6 +41,10 @@
+ constexpr unsigned int owf_flag_deg7_proof = 0b1'0000;
+ // - Do we need to prove the witness contains bits?
+ constexpr unsigned int owf_flag_witness_bits_check = 0b10'0000;
++// - Are the OWF internal states masked with a XOR-MAJ PRG output (only key|seed committed)?
++constexpr unsigned int owf_flag_masked_prg = 0b100'0000;
++// - With owf_flag_masked_prg: use the conservative XOR_22-MAJ_7 predicate instead of XOR_16-MAJ_3.
++constexpr unsigned int owf_flag_masked_prg_maj7 = 0b1000'0000;
+ } // namespace
+ 
+ // Enum of the supported one-way functions
+@@ -63,6 +67,14 @@
+             owf_flag_witness_bits_check,
+     v3_deg3 = v2 | owf_flag_witness_bits_check,
+     v3_em_deg3 = v2_em | owf_flag_witness_bits_check,
++    // Masked-PRG variants: per-round inverse constraints (with zero S-box handling) on states that
++    // are reconstructed as PRG(seed) + C instead of being committed.
++    v3_masked = aes_ecb | owf_flag_zero_sboxes | owf_flag_shrunk_keyspace | owf_flag_ctr_input |
++                owf_flag_witness_bits_check | owf_flag_masked_prg,
++    v3_em_masked = aes_em | owf_flag_zero_sboxes | owf_flag_shrunk_keyspace |
++                   owf_flag_witness_bits_check | owf_flag_masked_prg,
++    v3_masked_maj7 = v3_masked | owf_flag_masked_prg_maj7,
++    v3_em_masked_maj7 = v3_em_masked | owf_flag_masked_prg_maj7,
+ };
+ 
+ constexpr bool is_owf_with_aes_ecb(owf o)
+@@ -96,6 +108,55 @@
+     return std::to_underlying(o) & owf_flag_witness_bits_check;
+ }
+ 
++constexpr bool is_owf_with_masked_prg(owf o) { return std::to_underlying(o) & owf_flag_masked_prg; }
++
++constexpr bool is_owf_with_masked_prg_maj7(owf o)
++{
++    return std::to_underlying(o) & owf_flag_masked_prg_maj7;
++}
++
++// Coefficient of the elementary symmetric polynomial sigma_k in the algebraic normal form of
++// MAJ_b (b odd). A symmetric Boolean function f equals sum_k c_k sigma_k with
++// c_k = XOR_{j subset of k (bitwise)} f(j), where f(j) is the value on inputs of Hamming weight j.
++constexpr bool maj_anf_coeff(std::size_t b, std::size_t k)
++{
++    const std::size_t threshold = (b + 1) / 2;
++    bool parity = false;
++    for (std::size_t j = 0; j <= k; ++j)
++        if ((j & ~k) == 0 && j >= threshold)
++            parity = !parity;
++    return parity;
++}
++
++// Algebraic degree of MAJ_b, i.e. 2^floor(log2 b) (2 for b = 3, 4 for b = 7, 8 for b = 15).
++constexpr std::size_t maj_anf_degree(std::size_t b)
++{
++    std::size_t deg = 0;
++    for (std::size_t k = 0; k <= b; ++k)
++        if (maj_anf_coeff(b, k))
++            deg = k;
++    return deg;
++}
++
++// Parameters of the Goldreich XOR_a-MAJ_b PRG used to mask the OWF states.
++template <secpar S, owf O> struct masked_prg_params;
++
++template <owf O>
++    requires(is_owf_with_masked_prg(O))
++struct masked_prg_params<secpar::s128, O>
++{
++    // Seed length n in bits (balanced Hamming weight n/2 is enforced at key generation).
++    constexpr static std::size_t SEED_BITS = 384;
++    // XOR and MAJ localities: (16, 3) aggressive, (22, 7) conservative.
++    constexpr static std::size_t XOR_ARITY = is_owf_with_masked_prg_maj7(O) ? 22 : 16;
++    constexpr static std::size_t MAJ_ARITY = is_owf_with_masked_prg_maj7(O) ? 7 : 3;
++    // Algebraic degree of one PRG output bit.
++    constexpr static std::size_t DEGREE = maj_anf_degree(MAJ_ARITY);
++
++    static_assert(MAJ_ARITY % 2 == 1, "MAJ needs an odd arity");
++    static_assert(SEED_BITS % 16 == 0, "the seed needs an even number of bytes for balancing");
++};
++
+ // Enum of the supported PRGs
+ enum class prg
+ {
+@@ -397,13 +458,45 @@
+         v3::faest_256_f, v3::faest_em_128_s, v3::faest_em_128_f, v3::faest_em_192_s,               \
+         v3::faest_em_192_f, v3::faest_em_256_s, v3::faest_em_256_f
+ 
++// FAEST v3 with masked OWF states (short-signature variant with additional PRG assumption).
++// Same tau / w_grind / T_open as v3, so the CRT tables of v3 are reused.
++namespace v3_masked
++{
++template <secpar S, std::size_t TAU, bool IS_EM, bool MAJ7, std::size_t W_GRIND, std::size_t T_OPEN>
++using v3_masked_parameter_set = parameter_set<
++    S, TAU,
++    (IS_EM ? (MAJ7 ? owf::v3_em_masked_maj7 : owf::v3_em_masked)
++           : (MAJ7 ? owf::v3_masked_maj7 : owf::v3_masked)),
++    prg::aes_ctr, prg::aes_ctr,
++    (IS_EM ? leaf_hash::aes_ctr : leaf_hash::aes_ctr_stat_bind_same_hash), W_GRIND,
++    {bavc::one_tree, T_OPEN}, true, true>;
++
++// XOR_16-MAJ_3 (aggressive): QuickSilver degree 4
++using faest_128_f = v3_masked_parameter_set<secpar::s128, 17, false, false, 8, 108>;
++using faest_128_s = v3_masked_parameter_set<secpar::s128, 11, false, false, 7, 102>;
++using faest_em_128_f = v3_masked_parameter_set<secpar::s128, 17, true, false, 8, 105>;
++using faest_em_128_s = v3_masked_parameter_set<secpar::s128, 11, true, false, 7, 103>;
++
++// XOR_22-MAJ_7 (conservative): QuickSilver degree 8
++using faest_128_f_maj7 = v3_masked_parameter_set<secpar::s128, 17, false, true, 8, 108>;
++using faest_128_s_maj7 = v3_masked_parameter_set<secpar::s128, 11, false, true, 7, 102>;
++using faest_em_128_f_maj7 = v3_masked_parameter_set<secpar::s128, 17, true, true, 8, 105>;
++using faest_em_128_s_maj7 = v3_masked_parameter_set<secpar::s128, 11, true, true, 7, 103>;
++} // namespace v3_masked
++
++#define ALL_FAEST_V3_MASKED_INSTANCES                                                              \
++    v3_masked::faest_128_s, v3_masked::faest_128_f, v3_masked::faest_em_128_s,                     \
++        v3_masked::faest_em_128_f, v3_masked::faest_128_s_maj7, v3_masked::faest_128_f_maj7,       \
++        v3_masked::faest_em_128_s_maj7, v3_masked::faest_em_128_f_maj7
++
+ #define ALL_FAEST_V3_DEG3_INSTANCES                                                                \
+     v3_deg3::faest_128_s, v3_deg3::faest_128_f, v3_deg3::faest_192_s, v3_deg3::faest_192_f,        \
+         v3_deg3::faest_256_s, v3_deg3::faest_256_f, v3_deg3::faest_em_128_s,                       \
+         v3_deg3::faest_em_128_f, v3_deg3::faest_em_192_s, v3_deg3::faest_em_192_f,                 \
+         v3_deg3::faest_em_256_s, v3_deg3::faest_em_256_f
+ 
+-#define ALL_FAEST_INSTANCES ALL_FAEST_V2_INSTANCES, ALL_FAEST_V3_INSTANCES
++#define ALL_FAEST_INSTANCES                                                                        \
++    ALL_FAEST_V2_INSTANCES, ALL_FAEST_V3_INSTANCES, ALL_FAEST_V3_MASKED_INSTANCES
+ 
+ } // namespace faest
+ 
+--- /dev/null	2026-11-20 03:48:06.336876349 +0000
++++ work/owf_proof_v3_masked.cpp	2026-11-22 21:12:06.404198605 +0000
+@@ -0,0 +1,15 @@
++#include "owf_proof.inc"
++
++namespace faest
++{
++
++INST_OWF_CONSTRAINTS(v3_masked::faest_128_f);
++INST_OWF_CONSTRAINTS(v3_masked::faest_128_s);
++INST_OWF_CONSTRAINTS(v3_masked::faest_em_128_f);
++INST_OWF_CONSTRAINTS(v3_masked::faest_em_128_s);
++INST_OWF_CONSTRAINTS(v3_masked::faest_128_f_maj7);
++INST_OWF_CONSTRAINTS(v3_masked::faest_128_s_maj7);
++INST_OWF_CONSTRAINTS(v3_masked::faest_em_128_f_maj7);
++INST_OWF_CONSTRAINTS(v3_masked::faest_em_128_s_maj7);
++
++} // namespace faest
