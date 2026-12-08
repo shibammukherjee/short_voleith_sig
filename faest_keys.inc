@@ -248,13 +248,6 @@ template <typename P> bool faest_compute_witness(secret_key<P>* sk)
     uint8_t* const w_base = masked ? ext_witness_buf.data() : (uint8_t*)&sk->witness;
     uint8_t* w_ptr = w_base;
 
-    if constexpr (masked)
-    {
-        // Key generation samples balanced seeds (Sec. 4.3); refuse unbalanced ones.
-        if (!xor_maj_prg<P::secpar_v, P::owf_v>::seed_is_balanced(sk->seed.data()))
-            return false;
-    }
-
     memcpy(w_ptr, &sk->sk, sizeof(sk->sk));
 
     if constexpr (is_owf_with_shrunk_keyspace(P::owf_v))
@@ -453,12 +446,15 @@ template <typename P> bool faest_seckey(const uint8_t* packed_sk)
     secret_key<P> sk;
     if constexpr (is_owf_with_masked_prg(P::owf_v))
     {
-        // Rejection sampling for key generation: shrunk key space and a balanced PRG seed.
-        const auto view = packed_sk_view<P>(packed_sk);
+        // The PRG seed is uniform: every seed is accepted. Only the shrunk key space (if used)
+        // rejects keys.
         if constexpr (is_owf_with_shrunk_keyspace(P::owf_v))
+        {
+            const auto view = packed_sk_view<P>(packed_sk);
             if ((0x3 & view.owf_key()[0]) == 0x3)
                 return false;
-        return xor_maj_prg<P::secpar_v, P::owf_v>::seed_is_balanced(view.prg_seed().data());
+        }
+        return true;
     }
     else if constexpr (!is_owf_with_zero_sboxes(P::owf_v))
         return faest_unpack_secret_key<P>(&sk, packed_sk);

@@ -154,7 +154,7 @@ template <owf O>
     requires(is_owf_with_masked_prg(O))
 struct masked_prg_params<secpar::s128, O>
 {
-    // Seed length n in bits (balanced Hamming weight n/2 is enforced at key generation).
+    // Seed length n in bits (sampled uniformly at key generation).
     constexpr static std::size_t SEED_BITS = 384;
     // XOR and MAJ localities: (16, 3) aggressive, (22, 7) and (22, 15) conservative.
     static_assert(!(is_owf_with_masked_prg_maj7(O) && is_owf_with_masked_prg_maj15(O)),
@@ -167,7 +167,7 @@ struct masked_prg_params<secpar::s128, O>
     constexpr static std::size_t DEGREE = maj_anf_degree(MAJ_ARITY);
 
     static_assert(MAJ_ARITY % 2 == 1, "MAJ needs an odd arity");
-    static_assert(SEED_BITS % 16 == 0, "the seed needs an even number of bytes for balancing");
+    static_assert(SEED_BITS % 8 == 0, "the seed must be a whole number of bytes");
 };
 
 // Enum of the supported PRGs

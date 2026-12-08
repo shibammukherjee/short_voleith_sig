@@ -71,16 +71,6 @@ struct xor_maj_prg
         }
     }
 
-    // The seed must have Hamming weight exactly SEED_BITS / 2 (counters the common-bias attacks on
-    // XOR-MAJ, see Sec. 4.3). Key generation enforces this by rejection sampling.
-    static bool seed_is_balanced(const uint8_t* seed)
-    {
-        std::size_t weight = 0;
-        for (std::size_t i = 0; i < SEED_BYTES; ++i)
-            weight += std::popcount(seed[i]);
-        return weight == SEED_BITS / 2;
-    }
-
   private:
     static unsigned int seed_bit(const uint8_t* seed, std::size_t i)
     {

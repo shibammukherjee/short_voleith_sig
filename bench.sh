@@ -33,13 +33,15 @@ sleep 30s
 if command -v taskset >/dev/null 2>&1; then
     echo "[+] Running v3 benchmarks"
     taskset -c 0 "./${build_dir}/test/bench" 'bench variants - v3::*' --order lex --benchmark-samples 1000 --reporter XML > "${benchmark_out_v3}"
-bench" 'bench variants - v3_masked::*' --order lex --benchmark-samples 1000 --reporter XML > "${benchmark_out_v3_masked}"
+    echo "[+] Running v3_masked benchmarks"
+    taskset -c 0 "./${build_dir}/test/bench" 'bench variants - v3_masked::*' --order lex --benchmark-samples 1000 --reporter XML > "${benchmark_out_v3_masked}"
     echo "[+] Running v2 benchmarks"
     taskset -c 0 "./${build_dir}/test/bench" 'bench variants - v2::*' --order lex --benchmark-samples 1000 --reporter XML > "${benchmark_out_v2}"
 else
     echo "[+] Running v3 benchmarks"
     "./${build_dir}/test/bench" 'bench variants - v3::*' --order lex --benchmark-samples 1000 --reporter XML > "${benchmark_out_v3}"
-bench" 'bench variants - v3_masked::*' --order lex --benchmark-samples 1000 --reporter XML > "${benchmark_out_v3_masked}"
+    echo "[+] Running v3_masked benchmarks"
+    "./${build_dir}/test/bench" 'bench variants - v3_masked::*' --order lex --benchmark-samples 1000 --reporter XML > "${benchmark_out_v3_masked}"
     echo "[+] Running v2 benchmarks"
     "./${build_dir}/test/bench" 'bench variants - v2::*' --order lex --benchmark-samples 1000 --reporter XML > "${benchmark_out_v2}"
 fi
@@ -49,4 +51,5 @@ tar vczf "${archive_out}" \
     "${configure_log}" \
     "${build_log}" \
     "${benchmark_out_v2}" \
-    "${benchmark_out_v3}"
+    "${benchmark_out_v3}" \
+    "${benchmark_out_v3_masked}"
